@@ -256,6 +256,25 @@ textarea { resize: vertical; }
 .view { display: none; }
 .view.active { display: block; }
 
+/* Images */
+.img-row { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
+.img-thumb { position:relative; width:72px; height:72px; border-radius:8px; overflow:hidden; border:1px solid var(--border); background:var(--bg2,#efe7d0); }
+.img-thumb img { width:100%; height:100%; object-fit:cover; cursor:zoom-in; display:block; }
+.img-ph { width:100%; height:100%; display:flex; align-items:center; justify-content:center; color:var(--text3); font-size:12px; }
+.img-rm { position:absolute; top:2px; right:2px; width:20px; height:20px; border-radius:50%; border:none; background:rgba(0,0,0,.55); color:#fff; font-size:11px; line-height:20px; padding:0; cursor:pointer; }
+.img-add-btn { background:none; border:1px dashed var(--border); border-radius:8px; padding:4px 10px; font-size:12px; color:var(--text3); cursor:pointer; }
+.chat-bubble .img-thumb { width:110px; height:110px; }
+.chat-img-btn { background:#fff; border:1px solid var(--border); border-radius:50%; width:42px; height:42px; font-size:17px; flex-shrink:0; cursor:pointer; }
+.img-viewer { position:fixed; inset:0; background:rgba(0,0,0,.88); z-index:999; display:flex; align-items:center; justify-content:center; padding:16px; }
+.img-viewer img { max-width:100%; max-height:100%; border-radius:6px; }
+
+.file-chip { position:relative; display:flex; align-items:center; gap:8px; max-width:230px; min-height:46px; padding:6px 28px 6px 10px; background:#fff; border:1px solid var(--border); border-radius:8px; cursor:pointer; color:var(--text); text-align:left; }
+.file-chip .file-ico { font-size:20px; flex-shrink:0; }
+.file-chip .file-info { display:flex; flex-direction:column; min-width:0; }
+.file-chip .file-name { font-size:12px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:160px; }
+.file-chip .file-size { font-size:10px; color:var(--text3); }
+.file-chip .img-rm { top:50%; transform:translateY(-50%); right:4px; }
+
 /* Chat UI */
 .chat-messages { display:flex; flex-direction:column; gap:8px; padding:4px 0; }
 .chat-bubble { max-width:88%; padding:10px 14px; border-radius:14px; font-size:13px; line-height:1.65; word-break:break-word; }
@@ -300,18 +319,45 @@ const fbApp = initializeApp(firebaseConfig);
 const auth = getAuth(fbApp);
 const db = getFirestore(fbApp);
 
-// ─── Gemini Config ───
+// ─── AI Provider Config ───
 const DEFAULT_GEMINI_KEY = "AIzaSyA-Wr5C-V13Hvbj63tHIrYXuxdeQujmo-U";
 const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
+const DEFAULT_OPENAI_MODEL = "gpt-4o-mini";
 
+const AI_PROVIDERS = [
+  { id:"gemini", name:"Google Gemini", keyHint:"AIza…", keyUrl:"https://aistudio.google.com/apikey",
+    models:["gemini-2.5-flash","gemini-2.5-pro","gemini-2.0-flash","gemini-3.1-flash-lite"] },
+  { id:"openai", name:"OpenAI (ChatGPT)", keyHint:"sk-…", keyUrl:"https://platform.openai.com/api-keys",
+    models:["gpt-4o-mini","gpt-4o","gpt-4.1","gpt-4.1-mini","o4-mini"] },
+];
+
+function getProvider() { return S.settings.aiProvider || "gemini"; }
 function getGeminiKey() { return S.settings.geminiKey || DEFAULT_GEMINI_KEY; }
 function getGeminiModel() { return S.settings.geminiModel || DEFAULT_GEMINI_MODEL; }
+function getOpenAIKey() { return S.settings.openaiKey || ""; }
+function getOpenAIModel() { return S.settings.openaiModel || DEFAULT_OPENAI_MODEL; }
 
-async function callGemini(prompt, maxTokens = 500) {
+// Unified AI call — routes to the configured provider
+// images: array of dataURLs ("data:image/jpeg;base64,...")
+// attachments: dataURL strings (images) or {kind:'image'|'pdf'|'text'|'other', dataUrl?, text?, name?}
+async function callAI(prompt, maxTokens = 500, attachments = []) {
+  const att = (attachments || []).map(a => typeof a === 'string' ? { kind:'image', dataUrl:a } : a);
+  const texts = att.filter(a => a.kind === 'text');
+  const others = att.filter(a => a.kind === 'other');
+  const binary = att.filter(a => a.kind === 'image' || a.kind === 'pdf');
+  let p = prompt;
+  if (texts.length) p += '\n\n' + texts.map(t => `【附件檔案：${t.name}】\n${t.text}`).join('\n\n');
+  if (others.length) p += `\n\n（另有無法讀取內容的附件：${others.map(o => o.name).join('、')}，只能參考檔名）`;
+  if (getProvider() === "openai") return await callOpenAI(p, maxTokens, binary);
+  return await callGemini(p, maxTokens, binary);
+}
+// Back-compat alias
+const callGeminiCompat = callAI;
+
+async function callGemini(prompt, maxTokens = 500, images = []) {
   const model = getGeminiModel();
   const genConfig = { temperature: 0.3, maxOutputTokens: maxTokens };
   // For 2.5+/3.x models, thinking tokens count against the output budget.
-  // Limit thinking so the actual answer isn't starved/truncated.
   if (/gemini-(2\.5|3)/.test(model)) {
     genConfig.thinkingConfig = { thinkingBudget: 0 };
   }
@@ -319,18 +365,61 @@ async function callGemini(prompt, maxTokens = 500) {
     `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${getGeminiKey()}`,
     { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
+        contents: [{ parts: [
+          ...images.map(a => { const m = (a.dataUrl || '').match(/^data:(.*?);base64,(.*)$/); return m ? { inline_data: { mime_type: m[1], data: m[2] } } : null; }).filter(Boolean),
+          { text: prompt }
+        ] }],
         generationConfig: genConfig,
       }) }
   );
+  if (!resp.ok) {
+    const err = await resp.text();
+    throw new Error(`Gemini ${resp.status}: ${err.slice(0,200)}`);
+  }
   const data = await resp.json();
   const cand = data?.candidates?.[0];
-  // Collect all text parts (sometimes split across multiple parts)
   const txt = (cand?.content?.parts || []).map(p => p.text || "").join("");
   if (cand?.finishReason === "MAX_TOKENS") {
     console.warn("Gemini hit MAX_TOKENS, response may be truncated");
   }
   return txt;
+}
+
+async function callOpenAI(prompt, maxTokens = 500, images = []) {
+  const key = getOpenAIKey();
+  if (!key) throw new Error("尚未設定 OpenAI API Key");
+  const model = getOpenAIModel();
+  // o-series reasoning models use different params
+  const isReasoning = /^o\d/.test(model);
+  const body = {
+    model,
+    messages: [{ role: "user", content: images.length
+      ? [{ type:"text", text: prompt }, ...images.map(a => a.kind === 'pdf'
+          ? { type:"file", file:{ filename: a.name || 'file.pdf', file_data: a.dataUrl } }
+          : { type:"image_url", image_url:{ url: a.dataUrl } })]
+      : prompt }],
+  };
+  if (isReasoning) {
+    body.max_completion_tokens = maxTokens;
+  } else {
+    body.max_tokens = maxTokens;
+    body.temperature = 0.3;
+  }
+  const resp = await fetch("https://api.openai.com/v1/chat/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${key}` },
+    body: JSON.stringify(body),
+  });
+  if (!resp.ok) {
+    const err = await resp.text();
+    throw new Error(`OpenAI ${resp.status}: ${err.slice(0,200)}`);
+  }
+  const data = await resp.json();
+  const choice = data?.choices?.[0];
+  if (choice?.finish_reason === "length") {
+    console.warn("OpenAI hit token limit, response may be truncated");
+  }
+  return choice?.message?.content || "";
 }
 
 // ─── Constants ───
@@ -412,7 +501,7 @@ const PRESET_SOLVE_FWS = [
 ];
 
 // ─── Version ───
-const APP_VERSION = "v0.0.0.17";
+const APP_VERSION = "v0.0.0.20";
 
 // ─── Professional Knowledge Frameworks (auto-matched by AI) ───
 const PRO_FRAMEWORKS = [
@@ -457,6 +546,174 @@ async function fsGetAll(colPath) {
   const results = {};
   snap.forEach(d => { results[d.id] = d.data(); });
   return results;
+}
+
+// ─── Images (each image = its own doc, avoids 1MB reflection-doc limit) ───
+const IMG_CACHE = {};
+async function compressImage(file, maxSide = 1280, quality = 0.75) {
+  const url = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(file); });
+  const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = url; });
+  let { width:w, height:h } = img;
+  const sc = Math.min(1, maxSide / Math.max(w, h));
+  w = Math.round(w*sc); h = Math.round(h*sc);
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  c.getContext('2d').drawImage(img, 0, 0, w, h);
+  let out = c.toDataURL('image/jpeg', quality);
+  // Keep well under Firestore's 1MB doc limit
+  let q = quality;
+  while (out.length > 900000 && q > 0.3) { q -= 0.15; out = c.toDataURL('image/jpeg', q); }
+  return out;
+}
+async function saveImage(dataUrl) {
+  const id = 'img_' + Date.now().toString(36) + Math.random().toString(36).slice(2,7);
+  await fsSetDoc(`users/${currentUid}/images/${id}`, { data: dataUrl, createdAt: Date.now() });
+  IMG_CACHE[id] = dataUrl;
+  return id;
+}
+async function getImage(id) {
+  if (IMG_CACHE[id]) return IMG_CACHE[id];
+  const d = await fsGetDoc(`users/${currentUid}/images/${id}`);
+  if (d?.data) IMG_CACHE[id] = d.data;
+  return IMG_CACHE[id] || null;
+}
+async function getImages(ids = []) { return (await Promise.all(ids.filter(i => !i.startsWith('file_')).map(getImage))).filter(Boolean); }
+
+// ─── Files (meta doc + base64 chunks, each chunk its own doc) ───
+const FILE_MAX = 10 * 1024 * 1024;   // 10MB per file
+const CHUNK = 900000;                 // chars per chunk doc
+const FILE_META = {}, FILE_DATA = {};
+const TEXT_EXT = /\.(txt|md|markdown|csv|tsv|json|log|xml|html?|yaml|yml|ini|srt)$/i;
+const OFFICE_EXT = /\.(docx|pptx|xlsx)$/i;
+function readAs(file, how) {
+  return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r[how](file); });
+}
+let _jszipP;
+function loadJSZip() {
+  return _jszipP ||= new Promise((res, rej) => {
+    if (window.JSZip) return res(window.JSZip);
+    const sc = document.createElement('script');
+    sc.src = 'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js';
+    sc.onload = () => res(window.JSZip); sc.onerror = () => { _jszipP = null; rej(new Error('JSZip 載入失敗')); };
+    document.head.appendChild(sc);
+  });
+}
+function decodeXml(x) {
+  return x.replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&apos;/g,"'")
+          .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(+n)).replace(/&amp;/g,'&');
+}
+async function extractOfficeText(file) {
+  const zip = await (await loadJSZip()).loadAsync(file);
+  const names = Object.keys(zip.files);
+  const num = n => +(n.match(/(\d+)\.xml$/)?.[1] || 0);
+  let targets = [];
+  if (/\.docx$/i.test(file.name)) targets = names.filter(n => /^word\/(document|header\d*|footer\d*|footnotes)\.xml$/.test(n));
+  else if (/\.pptx$/i.test(file.name)) targets = names.filter(n => /^ppt\/slides\/slide\d+\.xml$/.test(n)).sort((a,b) => num(a) - num(b));
+  else if (/\.xlsx$/i.test(file.name)) targets = names.filter(n => n === 'xl/sharedStrings.xml');
+  const out = [];
+  for (const n of targets) {
+    const x = await zip.file(n).async('string');
+    out.push(decodeXml(x.replace(/<\/(w:p|a:p|si)>/g, '\n').replace(/<w:tab\/>/g, '\t').replace(/<[^>]+>/g, '')));
+  }
+  return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+async function saveFile(file) {
+  if (file.size > FILE_MAX) throw new Error(`「${file.name}」超過 10MB`);
+  const id = 'file_' + Date.now().toString(36) + Math.random().toString(36).slice(2,7);
+  const dataUrl = await readAs(file, 'readAsDataURL');
+  const mime = file.type || 'application/octet-stream';
+  const b64 = dataUrl.split(',')[1] || '';
+  // Extract readable text so AI can use it
+  let text = '';
+  try {
+    if (mime.startsWith('text/') || TEXT_EXT.test(file.name)) text = await readAs(file, 'readAsText');
+    else if (OFFICE_EXT.test(file.name)) text = await extractOfficeText(file);
+  } catch(e) { console.warn('Text extract failed:', e); }
+  text = (text || '').slice(0, 150000);
+  const chunks = Math.ceil(b64.length / CHUNK) || 1;
+  for (let i = 0; i < chunks; i++) {
+    await fsSetDoc(`users/${currentUid}/files/${id}/chunks/${i}`, { d: b64.slice(i*CHUNK, (i+1)*CHUNK) });
+  }
+  const meta = { name:file.name, mime, size:file.size, chunks, text, createdAt:Date.now() };
+  await fsSetDoc(`users/${currentUid}/files/${id}`, meta);
+  FILE_META[id] = meta; FILE_DATA[id] = `data:${mime};base64,${b64}`;
+  return id;
+}
+async function getFileMeta(id) {
+  if (FILE_META[id]) return FILE_META[id];
+  const m = await fsGetDoc(`users/${currentUid}/files/${id}`);
+  if (m) FILE_META[id] = m;
+  return FILE_META[id] || null;
+}
+async function getFileDataUrl(id) {
+  if (FILE_DATA[id]) return FILE_DATA[id];
+  const m = await getFileMeta(id); if (!m) return null;
+  const parts = await Promise.all(Array.from({ length:m.chunks }, (_, i) => fsGetDoc(`users/${currentUid}/files/${id}/chunks/${i}`)));
+  FILE_DATA[id] = `data:${m.mime};base64,` + parts.map(p => p?.d || '').join('');
+  return FILE_DATA[id];
+}
+// Build AI-ready parts from a mixed list of image/file ids
+async function getAttachParts(ids = []) {
+  const out = [];
+  for (const id of ids) {
+    try {
+      if (id.startsWith('file_')) {
+        const m = await getFileMeta(id); if (!m) continue;
+        if (m.text) out.push({ kind:'text', name:m.name, text:m.text.slice(0, 30000) });
+        else if (m.mime === 'application/pdf') out.push({ kind:'pdf', name:m.name, dataUrl: await getFileDataUrl(id) });
+        else if (m.mime.startsWith('image/')) out.push({ kind:'image', name:m.name, dataUrl: await getFileDataUrl(id) });
+        else out.push({ kind:'other', name:m.name });
+      } else {
+        const d = await getImage(id); if (d) out.push({ kind:'image', dataUrl:d });
+      }
+    } catch(e) { console.warn('Attachment load failed:', id, e); }
+  }
+  return out;
+}
+const _fileLoading = new Set();
+function fileMetaSync(id) {
+  if (FILE_META[id]) return FILE_META[id];
+  if (!_fileLoading.has(id)) {
+    _fileLoading.add(id);
+    getFileMeta(id).then(() => { _fileLoading.delete(id); render(); }).catch(() => _fileLoading.delete(id));
+  }
+  return null;
+}
+function fileIcon(m) {
+  const n = (m?.name || '').toLowerCase();
+  if (m?.mime === 'application/pdf') return '📕';
+  if (/\.docx?$/.test(n)) return '📘';
+  if (/\.xlsx?$|\.csv$/.test(n)) return '📗';
+  if (/\.pptx?$/.test(n)) return '📙';
+  if (m?.mime?.startsWith('audio/')) return '🎵';
+  if (m?.mime?.startsWith('video/')) return '🎬';
+  return '📄';
+}
+function fmtSize(b) { return b < 1024 ? b + 'B' : b < 1048576 ? (b/1024).toFixed(0) + 'KB' : (b/1048576).toFixed(1) + 'MB'; }
+const _imgLoading = new Set();
+function imgSrc(id) {
+  if (IMG_CACHE[id]) return IMG_CACHE[id];
+  if (!_imgLoading.has(id)) {
+    _imgLoading.add(id);
+    getImage(id).then(() => { _imgLoading.delete(id); render(); }).catch(() => _imgLoading.delete(id));
+  }
+  return '';
+}
+function imgThumbs(ids, onRemove) {
+  if (!ids?.length) return '';
+  return `<div class="img-row">${ids.map(id => {
+    const rm = onRemove ? `<button class="img-rm" onclick="event.stopPropagation();${onRemove.replace('{id}', id)}">✕</button>` : '';
+    if (id.startsWith('file_')) {
+      const m = fileMetaSync(id);
+      return `<div class="file-chip" onclick="openFile('${id}')" title="${m ? esc(m.name) : ''}">
+        <span class="file-ico">${fileIcon(m)}</span>
+        <span class="file-info"><span class="file-name">${m ? esc(m.name) : '載入中…'}</span>
+        <span class="file-size">${m ? fmtSize(m.size) + (m.text ? ' · AI 可讀' : m.mime === 'application/pdf' ? ' · AI 可讀' : '') : ''}</span></span>
+        ${rm}</div>`;
+    }
+    return `<div class="img-thumb">
+      ${imgSrc(id) ? `<img src="${imgSrc(id)}" onclick="viewImg('${id}')">` : '<div class="img-ph">…</div>'}
+      ${rm}</div>`;
+  }).join('')}</div>`;
 }
 
 async function saveRef(dateKey, data) { await fsSetDoc(`users/${currentUid}/reflections/${dateKey}`, data); }
@@ -538,7 +795,7 @@ async function aiAutoTag(answers, questions) {
 
 ${qList}`;
   try {
-    const text = await callGemini(prompt, 500);
+    const text = await callAI(prompt, 500);
     const obj = tryParseJSON(text);
     if (obj) {
       const result = {};
@@ -551,7 +808,7 @@ ${qList}`;
   return {};
 }
 
-async function aiGuidance(answers, questions, solveFwsList, recentContext) {
+async function aiGuidance(answers, questions, solveFwsList, recentContext, imgIds = []) {
   const answered = questions.filter(q => answers[q.id]?.trim());
   if (!answered.length) return null;
   const qList = answered.map(q=>`[${q.id}] 問：${q.text}\n答：${answers[q.id]}`).join("\n\n");
@@ -604,19 +861,21 @@ async function aiGuidance(answers, questions, solveFwsList, recentContext) {
 
 ${qList}`;
   try {
-    const text = await callGemini(prompt, 4000);
+    const images = await getAttachParts(imgIds.slice(0, 8));
+    const imgNote = images.length ? `\n\n使用者今天的反思附上了 ${images.length} 個附件（圖片或檔案，見附件），請仔細閱讀並納入分析。` : '';
+    const text = await callAI(prompt + imgNote, 4000, images);
     const obj = tryParseJSON(text);
     if (obj) return obj;
     console.warn("AI guidance: JSON parse failed, raw:", text);
-  } catch(e) { console.error("AI guidance error:", e); }
+  } catch(e) { console.error("AI guidance error:", e); showToast("AI 錯誤：" + (e.message||"").slice(0,50)); }
   return null;
 }
 
 // ─── AI Chat Follow-up ───
-async function aiChatFollowup(question, qHistory, recentContext, turnCount) {
+async function aiChatFollowup(question, qHistory, recentContext, turnCount, imgIds = []) {
   // qHistory: full back-and-forth for this question [{role, text/observation/followup}]
   const historyText = qHistory.map(m => {
-    if (m.role === "user") return `對方：${m.text}`;
+    if (m.role === "user") return `對方：${m.text || ''}${m.imgs?.length ? `（附上 ${m.imgs.length} 個附件）` : ''}`;
     return `你：${m.observation||''}${m.followup?' '+m.followup:''}`;
   }).join("\n");
   const fwBrief = PRO_FRAMEWORKS.map(f=>`${f.name}(${f.brief})`).join("；");
@@ -648,14 +907,16 @@ ${recentContext ? `\n（背景參考，對方近期的反思紀錄，可用於�
   "closing": "若 done=true，給這個主題一句溫暖的小結與洞見；done=false 則填 null"
 }`;
   try {
-    const text = await callGemini(prompt, 1500);
+    const images = await getAttachParts(imgIds);
+    const imgNote = images.length ? `\n\n對方這次附上了 ${images.length} 個附件（圖片或檔案，見附件）。請仔細閱讀內容，把你看到的與對方的反思連結起來回應。` : '';
+    const text = await callAI(prompt + imgNote, 1500, images);
     return tryParseJSON(text);
-  } catch(e) { console.error("Chat followup error:", e); }
+  } catch(e) { console.error("Chat followup error:", e); showToast("AI 錯誤：" + (e.message||"").slice(0,50)); }
   return null;
 }
 
 // ─── AI Chat Summary (after all questions done) ───
-async function aiChatSummary(chatHistory, questions, recentContext) {
+async function aiChatSummary(chatHistory, questions, recentContext, imgIds = []) {
   const fullChat = chatHistory.map(m => {
     const prefix = m.role==="user" ? "使用者" : "引導者";
     const qLabel = m.qId ? `[${m.qId}]` : "";
@@ -692,7 +953,9 @@ ${fullChat}
 
 注意：所有字串值不要使用換行符號。patterns 如果沒有跨天資料就留空陣列。`;
   try {
-    const text = await callGemini(prompt, 4000);
+    const images = await getAttachParts(imgIds.slice(0, 8));
+    const imgNote = images.length ? `\n\n使用者今天的反思附上了 ${images.length} 個附件（圖片或檔案，見附件），請仔細閱讀並納入分析。` : '';
+    const text = await callAI(prompt + imgNote, 4000, images);
     return tryParseJSON(text);
   } catch(e) { console.error("Chat summary error:", e); }
   return null;
@@ -727,7 +990,8 @@ const S = {
   activeSolveFws: [],
   editFw: null, user: null,
   // Editor state
-  edAns: {}, edQTags: {}, edSaving: false, edAiLoading: false,
+  edAns: {}, edQTags: {}, edImgs: {}, edSaving: false, edAiLoading: false,
+  chatPendingImgs: [], imgUploading: false,
   // Guidance state
   guideReport: null, guideLoading: false, guideError: null, guideExpanded: {},
   // Chat (引導式對話) state
@@ -767,6 +1031,11 @@ function applyFont() {
 function render() {
   const app = document.getElementById('app');
   if (!S.user) { renderLogin(app); return; }
+
+  // Preserve in-progress typing across re-renders (e.g. async image loads)
+  if (S.view === 'editor' && window.syncEditorAnswers) syncEditorAnswers();
+  const _chatInp = document.getElementById('chatInput');
+  const _chatDraft = (S.view === 'chat' && _chatInp) ? _chatInp.value : '';
 
   const fs = getSize().size;
   const ff = getFont().value;
@@ -808,6 +1077,7 @@ function render() {
   </nav>`;
 
   app.innerHTML = html;
+  if (_chatDraft) { const ci = document.getElementById('chatInput'); if (ci) ci.value = _chatDraft; }
   applyFont();
 
   // Scroll to top only when page changed
@@ -919,7 +1189,10 @@ function renderEditor(fs, ff) {
           </label>
           <textarea id="edTa_${q.id}" class="q-textarea" style="font-size:${fs}px;font-family:${ff}"
             placeholder="寫下你的想法…" rows="3">${esc(val)}</textarea>
-          <div class="q-tag-row">`;
+          ${imgThumbs(S.edImgs[q.id], `rmEdImg('${q.id}','{id}')`)}
+          <div class="q-tag-row">
+            <label class="img-add-btn">📷 圖片<input type="file" accept="image/*" multiple style="display:none" onchange="addEdImgs('${q.id}', this.files)"></label>
+            <label class="img-add-btn">📎 檔案<input type="file" multiple style="display:none" onchange="addEdImgs('${q.id}', this.files)"></label>`;
         myTags.forEach(t => {
           h += `<span class="q-tag" style="background:${gc(t)}" onclick="rmQTag('${q.id}','${t}')">${esc(t)} ✕</span>`;
         });
@@ -1213,7 +1486,7 @@ function renderChat(fs, ff) {
         <div class="chat-q-text">${esc(m.text)}</div>
       </div>`;
     } else if (m.role === 'user') {
-      h += `<div class="chat-bubble user">${esc(m.text)}</div>`;
+      h += `<div class="chat-bubble user">${m.text ? esc(m.text) : ''}${imgThumbs(m.imgs)}</div>`;
     } else if (m.role === 'ai') {
       h += `<div class="chat-bubble ai">`;
       if (m.observation) h += `<div>${esc(m.observation)}</div>`;
@@ -1240,21 +1513,26 @@ function renderChat(fs, ff) {
       // Topic wrapped up — offer to continue or move on
       h += `<div style="display:flex;flex-direction:column;gap:8px;padding:8px 0">
         <p style="font-size:12px;color:var(--text3);text-align:center">這個主題談得差不多了，你可以繼續補充，或進入下一題</p>
+        ${S.imgUploading ? '<div style="font-size:11px;color:var(--text3)">附件上傳中…</div>' : ''}${imgThumbs(S.chatPendingImgs, `rmChatImg('{id}')`)}
         <div class="chat-input-row" style="position:static">
           <textarea id="chatInput" rows="1" placeholder="想再補充什麼…"
             onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendChat()}"
             oninput="this.style.height='auto';this.style.height=Math.min(this.scrollHeight,120)+'px'"></textarea>
+          <label class="chat-img-btn" style="display:flex;align-items:center;justify-content:center" title="附加圖片">📷<input type="file" accept="image/*" multiple style="display:none" onchange="addChatImgs(this.files)"></label>
+          <label class="chat-img-btn" style="display:flex;align-items:center;justify-content:center" title="附加檔案">📎<input type="file" multiple style="display:none" onchange="addChatImgs(this.files)"></label>
           <button class="chat-send-btn" onclick="sendChat()" ${S.chatLoading?'disabled':''}>➤</button>
         </div>
         <button class="save-btn" style="margin:0" onclick="chatNextQ()">${S.chatQIdx+1 >= total ? '完成所有問題 →' : '下一題 →'}</button>
       </div>`;
     } else {
       const isFirstTurn = S.chatPhase === 'answer';
-      h += `<div class="chat-input-row">
+      h += `${S.imgUploading ? '<div style="font-size:11px;color:var(--text3)">附件上傳中…</div>' : ''}${imgThumbs(S.chatPendingImgs, `rmChatImg('{id}')`)}<div class="chat-input-row">
         <textarea id="chatInput" rows="1" placeholder="${isFirstTurn?'寫下你的想法…':'繼續說…'}"
           onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendChat()}"
           oninput="this.style.height='auto';this.style.height=Math.min(this.scrollHeight,120)+'px'"></textarea>
-        <button class="chat-send-btn" onclick="sendChat()" ${S.chatLoading?'disabled':''}>➤</button>
+        <label class="chat-img-btn" style="display:flex;align-items:center;justify-content:center" title="附加圖片">📷<input type="file" accept="image/*" multiple style="display:none" onchange="addChatImgs(this.files)"></label>
+          <label class="chat-img-btn" style="display:flex;align-items:center;justify-content:center" title="附加檔案">📎<input type="file" multiple style="display:none" onchange="addChatImgs(this.files)"></label>
+          <button class="chat-send-btn" onclick="sendChat()" ${S.chatLoading?'disabled':''}>➤</button>
       </div>
       <div style="display:flex;gap:8px;padding:2px 0;justify-content:flex-end">
         <button class="chat-skip-btn" onclick="chatNextQ()">${S.chatQIdx+1 >= total ? '結束對話 →' : '進入下一題 →'}</button>
@@ -1342,26 +1620,77 @@ function renderSettingsView(fs, ff) {
 
     <div class="field">
       <label class="field-lbl">✦ AI 模型設定</label>
-      <p style="font-size:11px;color:var(--text3);margin:0 0 6px;line-height:1.5">設定 Gemini API Key 與模型名稱，留空則使用預設值</p>
-      <div style="display:flex;flex-direction:column;gap:8px">
+      <p style="font-size:11px;color:var(--text3);margin:0 0 6px;line-height:1.5">選擇 AI 服務商，設定 API Key 與模型</p>
+      <div style="display:flex;flex-direction:column;gap:10px">
         <div>
-          <div style="font-size:11px;color:var(--text3);margin-bottom:3px">API Key</div>
-          <input class="field-input" id="inpGeminiKey" type="password" 
-            value="${esc(S.settings.geminiKey||'')}" 
-            placeholder="預設：AIzaSyA-Wr5C...（內建）"
+          <div style="font-size:11px;color:var(--text3);margin-bottom:4px">AI 服務商</div>
+          <div style="display:flex;gap:6px">`;
+  AI_PROVIDERS.forEach(p => {
+    const on = getProvider() === p.id;
+    h += `<button class="setting-opt${on?' active':''}" style="flex:1;justify-content:center;padding:8px" onclick="setAIProvider('${p.id}')">
+      <span style="font-size:12px;font-weight:${on?'700':'500'}">${p.name}</span>
+    </button>`;
+  });
+  h += `</div>
+        </div>`;
+
+  const curProv = AI_PROVIDERS.find(p => p.id === getProvider()) || AI_PROVIDERS[0];
+  if (getProvider() === 'gemini') {
+    h += `
+        <div>
+          <div style="font-size:11px;color:var(--text3);margin-bottom:3px">Gemini API Key</div>
+          <input class="field-input" id="inpGeminiKey" type="password"
+            value="${esc(S.settings.geminiKey||'')}"
+            placeholder="預設：內建 Key（可能已失效）"
             style="font-size:12px;font-family:monospace">
         </div>
         <div>
           <div style="font-size:11px;color:var(--text3);margin-bottom:3px">模型名稱</div>
-          <input class="field-input" id="inpGeminiModel" 
-            value="${esc(S.settings.geminiModel||'')}" 
-            placeholder="預設：gemini-2.5-flash"
+          <input class="field-input" id="inpGeminiModel"
+            value="${esc(S.settings.geminiModel||'')}"
+            placeholder="預設：${DEFAULT_GEMINI_MODEL}"
+            style="font-size:12px;font-family:monospace">
+          <div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:5px">`;
+    curProv.models.forEach(m => {
+      h += `<button style="background:rgba(138,114,48,0.1);border:none;border-radius:6px;padding:3px 8px;font-size:10px;color:var(--gold);cursor:pointer;font-family:monospace" onclick="document.getElementById('inpGeminiModel').value='${m}'">${m}</button>`;
+    });
+    h += `</div>
+        </div>`;
+  } else {
+    h += `
+        <div>
+          <div style="font-size:11px;color:var(--text3);margin-bottom:3px">OpenAI API Key</div>
+          <input class="field-input" id="inpOpenaiKey" type="password"
+            value="${esc(S.settings.openaiKey||'')}"
+            placeholder="sk-..."
             style="font-size:12px;font-family:monospace">
         </div>
-        <button class="save-btn" style="padding:8px;font-size:12px" onclick="saveGeminiSettings()">儲存 AI 設定</button>
-      </div>
-    </div>
+        <div>
+          <div style="font-size:11px;color:var(--text3);margin-bottom:3px">模型名稱</div>
+          <input class="field-input" id="inpOpenaiModel"
+            value="${esc(S.settings.openaiModel||'')}"
+            placeholder="預設：${DEFAULT_OPENAI_MODEL}"
+            style="font-size:12px;font-family:monospace">
+          <div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:5px">`;
+    curProv.models.forEach(m => {
+      h += `<button style="background:rgba(138,114,48,0.1);border:none;border-radius:6px;padding:3px 8px;font-size:10px;color:var(--gold);cursor:pointer;font-family:monospace" onclick="document.getElementById('inpOpenaiModel').value='${m}'">${m}</button>`;
+    });
+    h += `</div>
+        </div>`;
+  }
 
+  h += `
+        <div style="font-size:10px;color:var(--text3);line-height:1.5">
+          取得 Key：<a href="${curProv.keyUrl}" target="_blank" style="color:var(--gold)">${curProv.keyUrl}</a>
+        </div>
+        <div style="display:flex;gap:6px">
+          <button class="save-btn" style="flex:2;padding:8px;font-size:12px;margin:0" onclick="saveAISettings()">儲存 AI 設定</button>
+          <button class="add-btn" style="flex:1;padding:8px;font-size:12px;margin:0" onclick="testAIConnection()">測試連線</button>
+        </div>
+      </div>
+    </div>`;
+
+  h += `
     <div class="field">
       <label class="field-lbl">✦ AI 解決框架</label>
       <p style="font-size:11px;color:var(--text3);margin:0 0 6px;line-height:1.5">選擇 AI 引導分析時使用的對治框架，可複選。點名稱可編輯。</p>
@@ -1452,6 +1781,7 @@ window.goEd = (d) => {
   const ref0 = S.refs[d];
   S.edAns = ref0?.answers ? {...ref0.answers} : {};
   S.edQTags = ref0?.qTags ? JSON.parse(JSON.stringify(ref0.qTags)) : {};
+  S.edImgs = ref0?.imgs ? JSON.parse(JSON.stringify(ref0.imgs)) : {};
   S.edSaving = false; S.edAiLoading = false;
   render();
 };
@@ -1481,6 +1811,63 @@ window.changeMonth = (dir) => {
   const y=S.curMonth.getFullYear(), m=S.curMonth.getMonth();
   S.curMonth = new Date(y,m+dir,1);
   render();
+};
+
+// ─── Image actions ───
+async function uploadFiles(files) {
+  const ids = [];
+  for (const f of Array.from(files || [])) {
+    try {
+      if (f.type.startsWith('image/') && !/svg|gif/.test(f.type)) ids.push(await saveImage(await compressImage(f)));
+      else ids.push(await saveFile(f));
+    }
+    catch(e) { console.error('Upload error:', e); showToast('上傳失敗：' + (e.message||'').slice(0,50)); }
+  }
+  return ids;
+}
+window.addEdImgs = async (qId, files) => {
+  syncEditorAnswers();
+  S.imgUploading = true; showToast('上傳中…');
+  const ids = await uploadFiles(files);
+  S.imgUploading = false;
+  if (!S.edImgs[qId]) S.edImgs[qId] = [];
+  S.edImgs[qId].push(...ids);
+  if (ids.length) showToast(`已加入 ${ids.length} 個附件（記得儲存反思）`);
+  render();
+};
+window.rmEdImg = (qId, id) => {
+  syncEditorAnswers();
+  if (S.edImgs[qId]) S.edImgs[qId] = S.edImgs[qId].filter(x => x !== id);
+  render();
+};
+window.addChatImgs = async (files) => {
+  S.imgUploading = true; render();
+  const ids = await uploadFiles(files);
+  S.imgUploading = false;
+  S.chatPendingImgs.push(...ids);
+  render(); scrollChatBottom();
+};
+window.rmChatImg = (id) => { S.chatPendingImgs = S.chatPendingImgs.filter(x => x !== id); render(); };
+window.openFile = async (id) => {
+  try {
+    showToast('開啟檔案中…');
+    const m = await getFileMeta(id); const url0 = await getFileDataUrl(id);
+    if (!m || !url0) { showToast('找不到檔案'); return; }
+    const blob = await (await fetch(url0)).blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = m.name; a.target = '_blank';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  } catch(e) { console.error('Open file error:', e); showToast('開啟失敗：' + (e.message||'').slice(0,40)); }
+};
+window.viewImg = (id) => {
+  const src = IMG_CACHE[id]; if (!src) return;
+  const v = document.createElement('div');
+  v.className = 'img-viewer';
+  v.innerHTML = `<img src="${src}">`;
+  v.onclick = () => v.remove();
+  document.body.appendChild(v);
 };
 
 // ─── Editor actions ───
@@ -1523,7 +1910,7 @@ window.handleSave = async () => {
   const tags = [...new Set(Object.values(finalQTags).flat())];
   const ref0 = S.refs[S.selDate];
   const data = {
-    answers: S.edAns, qTags: finalQTags, tags,
+    answers: S.edAns, qTags: finalQTags, tags, imgs: S.edImgs || {},
     updatedAt: Date.now(), createdAt: ref0?.createdAt || Date.now(), exported: false
   };
   await saveRef(S.selDate, data);
@@ -1549,7 +1936,7 @@ window.runGuidance = async () => {
   S.guideLoading=true; S.guideError=null; render();
   const selSfws = S.solveFws.filter(sf=>S.activeSolveFws.includes(sf.id));
   const recentCtx = getRecentContext(7);
-  const result = await aiGuidance(ref0.answers, S.activeQs, selSfws, recentCtx);
+  const result = await aiGuidance(ref0.answers, S.activeQs, selSfws, recentCtx, Object.values(ref0.imgs || {}).flat());
   if (result) {
     S.guideReport = result;
     await saveGuidance(S.selDate, result);
@@ -1568,6 +1955,8 @@ window.goChat = (dateKey) => {
   if (existing?.chatHistory?.length) {
     // Resume previous conversation
     S.chatHistory = JSON.parse(JSON.stringify(existing.chatHistory));
+    S.edAns = existing.answers ? {...existing.answers} : S.edAns;
+    S.edImgs = existing.imgs ? JSON.parse(JSON.stringify(existing.imgs)) : (S.edImgs || {});
     S.chatSummary = existing.guidance || null;
     // Determine current question index from last question card
     const qCards = S.chatHistory.filter(m => m.type === 'question');
@@ -1591,7 +1980,7 @@ async function autoSaveChat() {
   try {
     const data = stripUndefined({
       answers: S.edAns, qTags: S.edQTags, tags: [],
-      chatHistory: S.chatHistory, guidance: S.chatSummary,
+      chatHistory: S.chatHistory, guidance: S.chatSummary, imgs: S.edImgs || {},
       updatedAt: Date.now(),
       createdAt: S.refs[S.selDate]?.createdAt || Date.now(),
       exported: false,
@@ -1605,16 +1994,25 @@ window.sendChat = async () => {
   const inp = document.getElementById('chatInput');
   if (!inp) return;
   const text = inp.value.trim();
-  if (!text || S.chatLoading) return;
+  const imgs = [...S.chatPendingImgs];
+  if ((!text && !imgs.length) || S.chatLoading || S.imgUploading) return;
 
   const curQ = S.activeQs[S.chatQIdx];
   if (!curQ) return;
 
   // Save user message
-  S.chatHistory.push({ role:"user", text, qId:curQ.id });
+  S.chatHistory.push({ role:"user", text, qId:curQ.id, imgs });
+  S.chatPendingImgs = [];
+  inp.value = "";
   // Accumulate answer to edAns
-  if (!S.edAns[curQ.id]) S.edAns[curQ.id] = text;
-  else S.edAns[curQ.id] += "\n" + text;
+  if (text) {
+    if (!S.edAns[curQ.id]) S.edAns[curQ.id] = text;
+    else S.edAns[curQ.id] += "\n" + text;
+  }
+  if (imgs.length) {
+    if (!S.edImgs[curQ.id]) S.edImgs[curQ.id] = [];
+    S.edImgs[curQ.id].push(...imgs);
+  }
 
   S.chatLoading = true;
   render();
@@ -1624,7 +2022,7 @@ window.sendChat = async () => {
   const qHistory = S.chatHistory.filter(m => m.qId === curQ.id && (m.role==="user"||m.role==="ai"));
   const turnCount = qHistory.filter(m => m.role === "user").length;
   const recentCtx = getRecentContext(7);
-  const result = await aiChatFollowup(curQ.text, qHistory, recentCtx, turnCount);
+  const result = await aiChatFollowup(curQ.text, qHistory, recentCtx, turnCount, imgs);
 
   S.chatLoading = false;
 
@@ -1669,7 +2067,7 @@ window.chatSkipQ = () => {
 window.generateChatSummary = async () => {
   S.chatLoading = true; render();
   const recentCtx = getRecentContext(7);
-  const result = await aiChatSummary(S.chatHistory, S.activeQs, recentCtx);
+  const result = await aiChatSummary(S.chatHistory, S.activeQs, recentCtx, Object.values(S.edImgs || {}).flat());
   S.chatLoading = false;
   if (result) {
     S.chatSummary = result;
@@ -1691,6 +2089,7 @@ window.saveChatResult = async () => {
       qTags: S.edQTags,
       tags: [],
       chatHistory: S.chatHistory,
+      imgs: S.edImgs || {},
       guidance: S.chatSummary,
       updatedAt: Date.now(),
       createdAt: S.refs[S.selDate]?.createdAt || Date.now(),
@@ -1865,15 +2264,54 @@ window.toggleSolveFw = async (id) => {
   render();
 };
 
-// ─── Gemini Settings ───
-window.saveGeminiSettings = async () => {
-  const key = document.getElementById('inpGeminiKey')?.value.trim() || '';
-  const model = document.getElementById('inpGeminiModel')?.value.trim() || '';
-  S.settings.geminiKey = key;
-  S.settings.geminiModel = model;
+// ─── AI Provider Settings ───
+window.setAIProvider = async (pid) => {
+  // Save current inputs before switching
+  const gk = document.getElementById('inpGeminiKey');
+  const gm = document.getElementById('inpGeminiModel');
+  const ok = document.getElementById('inpOpenaiKey');
+  const om = document.getElementById('inpOpenaiModel');
+  if (gk) S.settings.geminiKey = gk.value.trim();
+  if (gm) S.settings.geminiModel = gm.value.trim();
+  if (ok) S.settings.openaiKey = ok.value.trim();
+  if (om) S.settings.openaiModel = om.value.trim();
+  S.settings.aiProvider = pid;
   await saveSettings({ ...S.settings, activeQuestions:S.activeQs, solveFws:S.solveFws, activeSolveFws:S.activeSolveFws });
-  showToast("AI 設定已儲存");
+  render();
 };
+
+window.saveAISettings = async () => {
+  const gk = document.getElementById('inpGeminiKey');
+  const gm = document.getElementById('inpGeminiModel');
+  const ok = document.getElementById('inpOpenaiKey');
+  const om = document.getElementById('inpOpenaiModel');
+  if (gk) S.settings.geminiKey = gk.value.trim();
+  if (gm) S.settings.geminiModel = gm.value.trim();
+  if (ok) S.settings.openaiKey = ok.value.trim();
+  if (om) S.settings.openaiModel = om.value.trim();
+  await saveSettings({ ...S.settings, activeQuestions:S.activeQs, solveFws:S.solveFws, activeSolveFws:S.activeSolveFws });
+  showToast("AI 設定已儲存 ✓");
+};
+
+window.testAIConnection = async () => {
+  // Save current inputs first so the test uses them
+  await saveAISettings();
+  showToast("測試中…");
+  try {
+    const reply = await callAI("請只回覆兩個字：正常", 50);
+    if (reply && reply.trim()) {
+      showToast(`✓ 連線成功：${reply.trim().slice(0,20)}`);
+    } else {
+      showToast("連線成功但無回應內容");
+    }
+  } catch(e) {
+    console.error("AI test error:", e);
+    showToast("✕ " + (e.message || "連線失敗").slice(0, 60));
+  }
+};
+
+// Back-compat
+window.saveGeminiSettings = () => saveAISettings();
 
 // ─── Solve Framework CRUD ───
 window.goSfEdit = (id) => {
@@ -1958,6 +2396,9 @@ onAuthStateChanged(auth, async (user) => {
       if (stgDoc.sizeId) S.settings.sizeId = stgDoc.sizeId;
       if (stgDoc.geminiKey) S.settings.geminiKey = stgDoc.geminiKey;
       if (stgDoc.geminiModel) S.settings.geminiModel = stgDoc.geminiModel;
+      if (stgDoc.aiProvider) S.settings.aiProvider = stgDoc.aiProvider;
+      if (stgDoc.openaiKey) S.settings.openaiKey = stgDoc.openaiKey;
+      if (stgDoc.openaiModel) S.settings.openaiModel = stgDoc.openaiModel;
       if (stgDoc.activeQuestions) S.activeQs = stgDoc.activeQuestions;
       if (stgDoc.solveFws) S.solveFws = stgDoc.solveFws;
       if (stgDoc.activeSolveFws) S.activeSolveFws = stgDoc.activeSolveFws;
